@@ -23,7 +23,7 @@ and solution file formats number locations from 1.
 
 Two neighbourhoods are provided: the swap of the locations of two facilities,
 as the local neighbourhood, and the cyclic shift of every location, as the
-perturbation neighbourhood (for Marrouche AE).
+perturbation neighbourhood (for Marrouche EA).
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from roar_net_api.operations import (
     SupportsLocalNeighbourhood,
     SupportsMoves,
     SupportsMovesRightEndCloser,
+    SupportsMovesRightEndFarther,
     SupportsObjectiveValue,
     SupportsObjectiveValueIncrement,
     SupportsPerturbationNeighbourhood,
@@ -88,23 +89,58 @@ def unordered_pair(x: int) -> tuple[int, int]:
     return x - s * (s - 1) // 2, s
 
 
-def cycles(p: list[int]) -> list[list[int]]:
+def cycle_ids(p: list[int]) -> tuple[list[int], int]:
     """
-    Return the cycles of the permutation p. O(n).
+    Return the cycle id of every element of the permutation p, the cycles
+    being numbered 0, 1, ... in order of their smallest element, and the
+    number of cycles. O(n).
     """
-    seen = len(p) * [False]
-    result = []
+    cid = len(p) * [-1]
+    count = 0
     for r in range(len(p)):
-        cycle = []
-        i = r
-        while not seen[i]:
-            seen[i] = True
-            cycle.append(i)
-            i = p[i]
-        if cycle:
-            result.append(cycle)
-    return result
+        if cid[r] < 0:
+            i = r
+            while cid[i] < 0:
+                cid[i] = count
+                i = p[i]
+            count += 1
+    return cid, count
 
+
+
+def _pair_sums(
+    pi: Sequence[int],
+    fk: Sequence[int],
+    ftk: Sequence[int],
+    dk: Sequence[int],
+    dtk: Sequence[int],
+    fr: Sequence[int],
+    ftr: Sequence[int],
+    DR: Sequence[int],
+    DTR: Sequence[int],
+    fs: Sequence[int],
+    fts: Sequence[int],
+    DS: Sequence[int],
+    DTS: Sequence[int],
+) -> tuple[int, int]:
+    """
+    Return the Burkard-Rendl sums over every j of the pairs (k, r) and
+    (k, s), for `SwapMove._update_deltas`, in one O(n) loop that reads the
+    entries of k once for both. With x in {r, s}, the term of j is
+
+      (f[k][j] - f[x][j])(d[π(x)][π(j)] - d[π(k)][π(j)])
+        + (f[j][k] - f[j][x])(d[π(j)][π(x)] - d[π(j)][π(k)]),
+
+    where fk = f[k], ftk = f[.][k], dk = d[π(k)], dtk = d[.][π(k)], fx = f[x],
+    ftx = f[.][x], DX[j] = d[π(x)][π(j)] and DTX[j] = d[π(j)][π(x)].
+    """
+    tr = ts = 0
+    for j in range(len(pi)):
+        c = pi[j]
+        g, h, x, y = dk[c], dtk[c], fk[j], ftk[j]
+        tr += (x - fr[j]) * (DR[j] - g) + (y - ftr[j]) * (DTR[j] - h)
+        ts += (x - fs[j]) * (DS[j] - g) + (y - fts[j]) * (DTS[j] - h)
+    return tr, ts
 
 # --------------------------------- Solution ---------------------------------
 
@@ -191,6 +227,13 @@ class HammingSegment(SupportsSegmentLength):
         t0, t1 = self.t0, self.t1
         return (t1[s] != t0[r]) + (t1[r] != t0[s]) - (t1[r] != t0[r]) - (t1[s] != t0[s])
 
+    def _swap(self, r: int, s: int) -> None:
+        """Swap r and s in the right end, and update the length. O(1)."""
+        self.length += self._increment(r, s)
+        tt, t1 = self.tt, self.t1
+        tt[r], tt[s] = tt[s], tt[r]
+        t1[r], t1[s] = t1[s], t1[r]
+
     def _closer_pairs(self) -> Iterable[tuple[int, int]]:
         """
         Yield the pairs (r, s), r < s, whose swap brings the right end closer,
@@ -204,6 +247,33 @@ class HammingSegment(SupportsSegmentLength):
             if s != r and not (tt[s] == r and s < r):
                 yield min(r, s), max(r, s)
 
+    def _random_closer_pair(self) -> tuple[int, int] | None:
+        """
+        Return a uniformly random pair (r, s), r < s, among those of
+        `_closer_pairs`, or None if there is none. O(n), from the list of
+        closer pairs, which is O(n) for Hamming.
+        """
+        pairs = list(self._closer_pairs())
+        return random.choice(pairs) if pairs else None
+
+    def _farther_pairs(self) -> Iterable[tuple[int, int]]:
+        """
+        Yield the pairs (r, s), r < s, whose swap moves the right end farther
+        (increment +1 or +2), i.e., displaces at least one facility that is
+        currently at its left-end location (tt[i] == i).
+        """
+        tt = self.tt
+        n = len(tt)
+        is_fixed = [tt[i] == i for i in range(n)]
+        for r in range(n):
+            if is_fixed[r]:
+                for s in range(r + 1, n):
+                    yield r, s
+            else:
+                for s in range(r + 1, n):
+                    if is_fixed[s]:
+                        yield r, s
+
 
 @final
 class CayleySegment(SupportsSegmentLength):
@@ -212,6 +282,11 @@ class CayleySegment(SupportsSegmentLength):
     to the other, which is n minus the number of cycles of tt. A swap within a
     cycle splits it, and brings the right end closer by 1; a swap across two
     cycles merges them, and moves it away by 1.
+
+    The segment keeps the cycle id of every element of tt, `cid`, so that
+    whether two elements share a cycle is an O(1) test. Ids are arbitrary
+    integers, equal for the elements of a same cycle and distinct across
+    cycles; a split takes a fresh id from `next_id`.
     """
 
     def __init__(
@@ -221,37 +296,138 @@ class CayleySegment(SupportsSegmentLength):
         t1: list[int],
         tt: list[int],
         length: int,
+        cid: list[int],
+        next_id: int,
     ):
         self.neighbourhood = neighbourhood
         self.t0 = t0  # Left end permutation
         self.t1 = t1  # Right end permutation
         self.tt = tt
         self.length = length
+        self.cid = cid  # Cycle id of every element of tt
+        self.next_id = next_id
+        # python -O to drop the assertion
+        assert next_id > max(cid, default=-1)
+
+    def _cid_valid(self) -> bool:
+        """Whether cid labels the cycles of tt exactly. O(n), for assertions."""
+        # cid and the canonical ids must match one to one
+        ref, count = cycle_ids(self.tt)
+        return len(set(zip(ref, self.cid))) == count == len(set(self.cid))
 
     def segment_length(self) -> int:
         # python -O to drop the assertion
-        assert self.length == len(self.tt) - len(cycles(self.tt))
+        assert self.length == len(self.tt) - cycle_ids(self.tt)[1] and self._cid_valid()
         return self.length
 
     def _increment(self, r: int, s: int) -> int:
-        """Return the length increment of swapping r and s in the right end.
-        O(n) worst case."""
-        tt = self.tt
-        i = tt[r]
-        while i != r:
-            if i == s:
-                return -1
+        """Return the length increment of swapping r and s in the right end. O(1)."""
+        return -1 if self.cid[r] == self.cid[s] else 1
+
+    def _swap(self, r: int, s: int) -> None:
+        """
+        Swap r and s in the right end, and update the length and the cycle
+        ids. Only the cycle of r is relabelled: on a split, the new cycle of r
+        takes a fresh id; on a merge, the cycle of r takes the id of the cycle
+        of s, before the swap joins them. O(L), L the length of the cycle of r.
+
+        Relabelling the shorter of the two cycles instead would bound this by
+        O(min) and a run of merges by O(n log n), but finding it walks both
+        cycles in step. On random VDS- and crossover-like walks that cost
+        more than it saved, and either way it is negligible next to a scan of
+        the moves or an update of the delta table.
+        """
+        tt, t1, cid = self.tt, self.t1, self.cid
+        merge = cid[r] != cid[s]
+        if merge:
+            new_id = cid[s]
+            self.length += 1
+        else:
+            # Split: swap first, so that the walk below covers r's new cycle
+            tt[r], tt[s] = tt[s], tt[r]
+            new_id = self.next_id
+            self.next_id += 1
+            self.length -= 1
+        i = r
+        while True:
+            cid[i] = new_id
             i = tt[i]
-        return 1
+            if i == r:
+                break
+        if merge:
+            tt[r], tt[s] = tt[s], tt[r]
+        t1[r], t1[s] = t1[s], t1[r]
+        # python -O to drop the assertion
+        assert self._cid_valid()
 
     def _closer_pairs(self) -> Iterable[tuple[int, int]]:
-        """Yield the pairs (r, s), r < s, within a same cycle of tt.
-        O(n^2) worst case."""
-        for cycle in cycles(self.tt):
-            for i in range(len(cycle)):
-                for j in range(i + 1, len(cycle)):
-                    r, s = cycle[i], cycle[j]
-                    yield min(r, s), max(r, s)
+        """
+        Yield the pairs (r, s), r < s, within a same cycle of tt. O(n) to group
+        the elements by cycle, then O(1) per pair, sum_c L_c (L_c - 1) / 2 over
+        the cycles c.
+        """
+        groups: dict[int, list[int]] = {}
+        for i, c in enumerate(self.cid):
+            groups.setdefault(c, []).append(i)
+        # Each group lists its elements in increasing order
+        for group in groups.values():
+            for j in range(1, len(group)):
+                s = group[j]
+                for i in range(j):
+                    yield group[i], s
+
+    def _random_closer_pair(self) -> tuple[int, int] | None:
+        """
+        Return a uniformly random pair (r, s), r < s, within a same cycle of
+        tt, or None if there is none, without listing the O(n^2) closer
+        pairs. A cycle c of length L_c is picked with weight L_c(L_c - 1)/2,
+        its number of pairs, then two of its elements uniformly, so every
+        closer pair has probability 1/W, W the sum of the weights. O(n): one
+        pass over cid to count the cycles, then a walk along the picked one.
+        """
+        cid, tt = self.cid, self.tt
+        size: dict[int, int] = {}
+        first: dict[int, int] = {}  # One element of each cycle
+        for i, c in enumerate(cid):
+            if c in size:
+                size[c] += 1
+            else:
+                size[c] = 1
+                first[c] = i
+        total = 0
+        for length in size.values():
+            total += length * (length - 1) // 2
+        if total == 0:
+            return None
+        # A cycle with weight L(L - 1)/2, by a cumulative search
+        x = random.randrange(total)
+        for c, length in size.items():
+            w = length * (length - 1) // 2
+            if x < w:
+                break
+            x -= w
+        # Two distinct positions along it, reached by walking it from first[c]
+        i, j = sorted(random.sample(range(length), 2))
+        e = first[c]
+        for _ in range(i):
+            e = tt[e]
+        r = e
+        for _ in range(j - i):
+            e = tt[e]
+        return (r, e) if r < e else (e, r)
+
+    def _farther_pairs(self) -> Iterable[tuple[int, int]]:
+        """
+        Yield the pairs (r, s), r < s, across two different cycles of tt, in
+        the order of `SwapNeighbourhood.moves`. O(n^2), one id comparison per
+        pair of facilities.
+        """
+        cid = self.cid
+        for s in range(1, len(cid)):
+            cs = cid[s]
+            for r in range(s):
+                if cid[r] != cs:
+                    yield r, s
 
 
 Segment = HammingSegment | CayleySegment
@@ -268,95 +444,74 @@ class SwapMove(
     SupportsApplyMoveRightEnd[Segment],
 ):
     def __init__(self, neighbourhood: SwapNeighbourhood, r: int, s: int):
+        assert r != s
+        # The delta table is indexed [s][r] with r < s
+        if r > s:
+            r, s = s, r
         self.neighbourhood = neighbourhood
         self.r = r
         self.s = s
 
     def __str__(self) -> str:
-        return f"Move: exchange the locations of facilities {self.r} and {self.s}"
-
-    @staticmethod
-    def _burkard_delta(
-        problem: Problem, permutation: Sequence[int], r: int, s: int
-    ) -> int:
-        """
-        Return the objective value delta caused by swapping locations of
-        facilities r and s in the permutation, using Burkard and Rendl 1984
-        O(n) formula. Valid for any matrices, symmetric or not, with any
-        diagonals. DOI: 10.1016/0377-2217(84)90231-5
-        """
-        f, d, n = problem.flow, problem.distance, problem.n
-        pi = permutation
-        a, b = pi[r], pi[s]
-
-        increment = 0
-        for k in range(n):
-            if k == r or k == s:
-                continue
-            c = pi[k]
-            increment += f[r][k] * (d[b][c] - d[a][c]) + f[k][r] * (d[c][b] - d[c][a])
-            increment += f[s][k] * (d[a][c] - d[b][c]) + f[k][s] * (d[c][a] - d[c][b])
-
-        increment += f[r][r] * (d[b][b] - d[a][a]) + f[s][s] * (d[a][a] - d[b][b])
-        increment += f[r][s] * (d[b][a] - d[a][b]) + f[s][r] * (d[a][b] - d[b][a])
-        return increment
-
-    @staticmethod
-    def _taillard_delta(
-        problem: Problem,
-        permutation: Sequence[int],
-        delta: int,
-        u: int,
-        v: int,
-        r: int,
-        s: int,
-    ) -> int:
-        """
-        Return the delta of exchanging locations of facilities u and v after
-        those of r and s have just been exchanged, given the delta it
-        had before, using Taillard 1995 O(1) formula. The {u, v} and {r, s}
-        pairs must be disjoint, else Burkard and Rendl 1984 O(n) formula is
-        used. DOI: 10.1016/0966-8349(95)00008-6
-
-        """
-        f, d = problem.flow, problem.distance
-        pi = permutation
-        pr, ps, pu, pv = pi[r], pi[s], pi[u], pi[v]
-        return (
-            delta
-            + (f[r][u] - f[r][v] + f[s][v] - f[s][u])
-            * (d[ps][pu] - d[ps][pv] + d[pr][pv] - d[pr][pu])
-            + (f[u][r] - f[v][r] + f[v][s] - f[u][s])
-            * (d[pu][ps] - d[pv][ps] + d[pv][pr] - d[pu][pr])
-        )
+        return f"Move: exchange the locations of facilities {self.r} and {self.s} (numbered from 0)"
 
     def _update_deltas(self, solution: Solution, delta: int) -> None:
         """
-        Updates Taillard 1995's approach delta matrix after the move has been
+        Update the delta table of the solution after the move has been
         applied, `delta` being the value the move had before. Called by
-        `apply_move` once the locations have been exchanged, so every
-        formula below reads the new permutation. Three cases, O(n^2) in all:
-          - the O(n^2) pairs disjoint from {r, s}, almost all of them:
-            `_taillard_delta` from their previous value, O(1) each
-          - the 2(n-2) in O(n) pairs sharing one facility with (r, s):
-            `_burkard_delta` from the instance data, O(n) each
-          - (r, s) itself: exchanging back undoes the move, so its delta is
-            the opposite of what it was, and it is skipped by the loop.
+        `apply_move` once the locations have been exchanged, so π below is the
+        new permutation. O(n^2) in all, in two passes. The first one uses
+        Taillard's formula, for every pair (u, v) disjoint from {r, s}.
+        Then, the 2(n-2) pairs sharing one facility with (r, s) are recomputed
+        with Burkard and Rendl's formula, O(n) each.
         """
         problem, pi, deltas = solution.problem, solution.permutation, solution.deltas
         assert deltas is not None
-        r, s = self.r, self.s
-        for v in range(problem.n):
-            row = deltas[v]
+        r, s, n = self.r, self.s, problem.n
+        f, ft, d, dt = problem.flow, problem.flow_t, problem.distance, problem.distance_t
+        fr, fs, ftr, fts = f[r], f[s], ft[r], ft[s]
+        pr, ps = pi[r], pi[s]
+        dr, ds, dtr, dts = d[pr], d[ps], dt[pr], dt[ps]
+        # d[π(x)][π(j)] and d[π(j)][π(x)] for x = r, s, for every j
+        DR = [dr[c] for c in pi]
+        DS = [ds[c] for c in pi]
+        DTR = [dtr[c] for c in pi]
+        DTS = [dts[c] for c in pi]
+
+        # Pass 1: Taillard, over all pairs
+        A = [fr[k] - fs[k] for k in range(n)]
+        B = [DS[k] - DR[k] for k in range(n)]
+        C = [ftr[k] - fts[k] for k in range(n)]
+        E = [DTS[k] - DTR[k] for k in range(n)]
+        for v in range(1, n):
+            row, av, bv, cv, ev = deltas[v], A[v], B[v], C[v], E[v]
             for u in range(v):
-                # if u == r and v == s:
-                #     continue
-                if u == r or u == s or v == r or v == s:
-                    if u == r and v == s:
-                        continue
-                    row[u] = self._burkard_delta(problem, pi, u, v)
-                else:
-                    row[u] = self._taillard_delta(problem, pi, row[u], u, v, r, s)
+                row[u] += (A[u] - av) * (B[u] - bv) + (C[u] - cv) * (E[u] - ev)
+
+        # Pass 2: Burkard-Rendl for the pairs (k, r) and (k, s), with one loop
+        # over j per k (`_pair_sums`); the sums run over every j, then the
+        # terms of j = k and j = x are taken out and those within {k, x}
+        # added, as in `Problem._swap_delta_gen`
+        VR, VS = n * [0], n * [0]
+        for k in range(n):
+            fk, ftk, a = f[k], ft[k], pi[k]
+            dk, dtk = d[a], dt[a]
+            tr, ts = _pair_sums(pi, fk, ftk, dk, dtk, fr, ftr, DR, DTR, fs, fts, DS, DTS)
+            tr -= (fk[k] - fr[k]) * (DR[k] - dk[a]) + (ftk[k] - ftr[k]) * (DTR[k] - dtk[a])
+            tr -= (fk[r] - fr[r]) * (DR[r] - dk[pr]) + (ftk[r] - ftr[r]) * (DTR[r] - dtk[pr])
+            VR[k] = tr + (fk[k] - fr[r]) * (DR[r] - dk[a]) + (fk[r] - fr[k]) * (DR[k] - dk[pr])
+            ts -= (fk[k] - fs[k]) * (DS[k] - dk[a]) + (ftk[k] - fts[k]) * (DTS[k] - dtk[a])
+            ts -= (fk[s] - fs[s]) * (DS[s] - dk[ps]) + (ftk[s] - fts[s]) * (DTS[s] - dtk[ps])
+            VS[k] = ts + (fk[k] - fs[s]) * (DS[s] - dk[a]) + (fk[s] - fs[k]) * (DS[k] - dk[ps])
+
+        # Store by range of k, in the [larger][smaller] table (r < s)
+        deltas[r][:r] = VR[:r]  # k < r
+        deltas[s][:r] = VS[:r]  # k < r
+        deltas[s][r + 1 : s] = VS[r + 1 : s]  # r < k < s
+        for k in range(r + 1, n):  # k > r (k = s is overwritten below)
+            deltas[k][r] = VR[k]
+        for k in range(s + 1, n):  # k > s
+            deltas[k][s] = VS[k]
         deltas[s][r] = -delta
 
     def objective_value_increment(self, solution: Solution) -> int:
@@ -366,9 +521,7 @@ class SwapMove(
         carries its delta table and the O(n) formula otherwise.
         """
         if solution.deltas is None:
-            return self._burkard_delta(
-                solution.problem, solution.permutation, self.r, self.s
-            )
+            return solution.problem._swap_delta(solution.permutation, self.r, self.s)
         return solution.deltas[self.s][self.r]
 
     def apply_move(self, solution: Solution) -> Solution:
@@ -391,11 +544,7 @@ class SwapMove(
 
     def apply_move_right_end(self, segment: Segment) -> Segment:
         assert self.neighbourhood.problem is segment.neighbourhood.problem
-        r, s = self.r, self.s
-        segment.length += segment._increment(r, s)
-        tt, t1 = segment.tt, segment.t1
-        tt[r], tt[s] = tt[s], tt[r]
-        t1[r], t1[s] = t1[s], t1[r]
+        segment._swap(self.r, self.s)
         return segment
 
 
@@ -465,6 +614,7 @@ class SwapNeighbourhood(
     SupportsRandomMove[Solution, SwapMove],
     SupportsSegment[Solution, Segment],
     SupportsMovesRightEndCloser[Segment, SwapMove],
+    SupportsMovesRightEndFarther[Segment, SwapMove],
     SupportsRandomMoveRightEndCloser[Segment, SwapMove],
 ):
     """
@@ -524,8 +674,8 @@ class SwapNeighbourhood(
         if self.problem.metric == "hamming":
             length = sum(tt[i] != i for i in range(n))
             return HammingSegment(self, t0.copy(), t1.copy(), tt, length)
-        length = n - len(cycles(tt))
-        return CayleySegment(self, t0.copy(), t1.copy(), tt, length)
+        cid, count = cycle_ids(tt)
+        return CayleySegment(self, t0.copy(), t1.copy(), tt, n - count, cid, count)
 
     def moves_right_end_closer(self, segment: Segment) -> Iterable[SwapMove]:
         assert self.problem is segment.neighbourhood.problem
@@ -533,9 +683,20 @@ class SwapNeighbourhood(
         for r, s in segment._closer_pairs():
             yield SwapMove(self, r, s)
 
+    def moves_right_end_farther(self, segment: Segment) -> Iterable[SwapMove]:
+        assert self.problem is segment.neighbourhood.problem
+        # SwapMove expects r < s, as the delta table is indexed [s][r]
+        for r, s in segment._farther_pairs():
+            yield SwapMove(self, r, s)
+
     def random_move_right_end_closer(self, segment: Segment) -> SwapMove | None:
-        moves = list(self.moves_right_end_closer(segment))
-        return random.choice(moves) if moves else None
+        """
+        Return a uniformly random move that brings the right end closer, or
+        None if the ends are equal. O(n) for both metrics.
+        """
+        assert self.problem is segment.neighbourhood.problem
+        pair = segment._random_closer_pair()
+        return None if pair is None else SwapMove(self, *pair)
 
 
 @final
@@ -607,6 +768,9 @@ class Problem(
         self.distance = tuple(tuple(row) for row in distance)
         self.name = name
         self.n = len(self.flow)
+        self.flow_t: tuple[tuple[int, ...], ...] = tuple(zip(*self.flow))
+        self.distance_t: tuple[tuple[int, ...], ...] = tuple(zip(*self.distance))
+        self._swap_delta = self._swap_delta_gen
         # Whether solutions carry a table of the deltas of every exchange,
         # maintained after each move so that an increment is a lookup rather
         # than an O(n) computation. Off, deltas are computed on request.
@@ -634,6 +798,35 @@ class Problem(
             for j in range(n)
         )
 
+    def _swap_delta_gen(self, pi: Sequence[int], r: int, s: int) -> int:
+        """
+        Return the objective value delta of exchanging the locations of
+        facilities r and s in the permutation pi, with Burkard and Rendl 1984's
+        O(n) formula. Valid for any matrices, symmetric or not, with any
+        diagonals. DOI: 10.1016/0377-2217(84)90231-5
+
+        With a = π(r), b = π(s) and c = π(k), the terms of each k ∉ {r, s}
+        group into two products,
+
+          (f[r][k] - f[s][k])(d[b][c] - d[a][c]) + (f[k][r] - f[k][s])(d[c][b] - d[c][a]),
+
+        and the transposes turn the columns into rows hoisted out of the loop.
+        The loop runs over all k, without a branch, and the terms of k = r
+        and k = s are taken out afterwards.
+        """
+        a, b = pi[r], pi[s]
+        fr, fs, ftr, fts = self.flow[r], self.flow[s], self.flow_t[r], self.flow_t[s]
+        da, db, dta, dtb = self.distance[a], self.distance[b], self.distance_t[a], self.distance_t[b]
+        total = 0
+        for k in range(self.n):
+            c = pi[k]
+            total += (fr[k] - fs[k]) * (db[c] - da[c]) + (ftr[k] - fts[k]) * (dtb[c] - dta[c])
+        # Terms of k = r (c = a) and k = s (c = b), wrongly in the sum
+        total -= (fr[r] - fs[r]) * (db[a] - da[a]) + (ftr[r] - fts[r]) * (dtb[a] - dta[a])
+        total -= (fr[s] - fs[s]) * (db[b] - da[b]) + (ftr[s] - fts[s]) * (dtb[b] - dta[b])
+        # Terms of the pairs within {r, s}
+        return total + (fr[r] - fs[s]) * (db[b] - da[a]) + (fr[s] - fs[r]) * (db[a] - da[b])
+
     def _delta_matrix(self, permutation: Sequence[int]) -> list[list[int]]:
         """
         Return the objective value deltas of every swap, computed from
@@ -644,7 +837,7 @@ class Problem(
         when a solution is created or rolled.
         """
         return [
-            [SwapMove._burkard_delta(self, permutation, r, s) for r in range(s)]
+            [self._swap_delta(permutation, r, s) for r in range(s)]
             for s in range(self.n)
         ]
 
